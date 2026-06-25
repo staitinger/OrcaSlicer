@@ -1574,6 +1574,7 @@ PRINT_CONFIG_CLASS_DERIVED_DEFINE(
     ((ConfigOptionFloatOrPercent,     spiral_mode_max_xy_smoothing))
     ((ConfigOptionFloat,              spiral_finishing_flow_ratio))
     ((ConfigOptionFloat,              spiral_starting_flow_ratio))
+    ((ConfigOptionInt,                spiral_mode_wall_count))
     ((ConfigOptionInt,                standby_temperature_delta))
     ((ConfigOptionFloat,                preheat_time))
     ((ConfigOptionInt,                preheat_steps))

@@ -196,7 +196,13 @@ static std::vector<VolumeSlices> slice_volumes_inner(
                     if (model_volume->is_model_part() && print_config.spiral_mode) {
                         auto it = std::find_if(layer_range.volume_regions.begin(), layer_range.volume_regions.end(),
                             [model_volume](const auto &slice){ return model_volume == slice.model_volume; });
-                        params.mode = MeshSlicingParams::SlicingMode::PositiveLargestContour;
+                        // Orca: multi-wall (thick) vase fills the actual cross-section, so it must
+                        // KEEP holes -> Regular slicing (also adapts per slice, so tapered tubes /
+                        // cones work). Classic single-wall vase keeps the largest positive contour
+                        // only (holes filled) for one clean outer spiral.
+                        params.mode = (print_config.spiral_mode_wall_count.value == 1)
+                                          ? MeshSlicingParams::SlicingMode::PositiveLargestContour
+                                          : MeshSlicingParams::SlicingMode::Regular;
                         // Slice the bottom layers with SlicingMode::Regular.
                         // This needs to be in sync with LayerRegion::make_perimeters() spiral_mode!
                         const PrintRegionConfig &region_config = it->region->config();

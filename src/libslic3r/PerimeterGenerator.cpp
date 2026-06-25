@@ -1141,6 +1141,326 @@ static void reorient_perimeters(ExtrusionEntityCollection &entities, bool steep_
     }
 }
 
+// Orca: Multi-wall (thick) spiral vase.
+// Morph the N concentric perimeter loops of one slice into a SINGLE continuous, smooth
+// Archimedean spiral (one open ExtrusionPath) instead of N separate closed loops. The spiral
+// runs outer->inner, alternating to inner->outer on odd layers, so there is no gap or sharp
+// jerk between rings. Z is applied later by the SpiralVase post-processor (all points keep z=0).
+static void make_multiwall_spiral(ExtrusionEntityCollection &entities, size_t layer_id)
+{
+    // 1. Collect the ExtrusionLoop entities.
+    std::vector<const ExtrusionLoop *> loops;
+    loops.reserve(entities.entities.size());
+    for (const ExtrusionEntity *ee : entities.entities)
+        if (const ExtrusionLoop *loop = dynamic_cast<const ExtrusionLoop *>(ee))
+            loops.push_back(loop);
+    if (loops.size() < 2)
+        return; // nothing to morph, leave unchanged
+
+    // 2. Capture the closed contour of each loop as a Polygon, and a reference ExtrusionPath
+    //    (role/mm3_per_mm/width/height) taken from the outermost loop (largest area).
+    struct LoopPoly {
+        Polygon              polygon;
+        const ExtrusionPath *ref;
+    };
+    std::vector<LoopPoly> loop_polys;
+    loop_polys.reserve(loops.size());
+    for (const ExtrusionLoop *loop : loops) {
+        if (loop->paths.empty())
+            continue;
+        loop_polys.push_back({ loop->polygon(), &loop->paths.front() });
+    }
+    if (loop_polys.size() < 2)
+        return;
+
+    // 3. Sort by abs(area) descending (outermost first).
+    std::stable_sort(loop_polys.begin(), loop_polys.end(),
+        [](const LoopPoly &a, const LoopPoly &b) {
+            return std::abs(a.polygon.area()) > std::abs(b.polygon.area());
+        });
+    const ExtrusionPath &ref = *loop_polys.front().ref; // outermost loop's reference path
+
+    // 3b. Filter the sorted loops down to a clean, NESTED, concentric sequence before morphing.
+    //     Filling a solid all the way to its center spawns tiny and/or off-center fragment loops
+    //     near the middle; the plain area-sort interleaves them, so blending dives radially
+    //     (r8 -> r1 -> r8) and produces big radial jumps/crossings. We keep only loops that are
+    //     both concentric with the outermost loop and strictly nested (monotonically shrinking),
+    //     and we stop once a loop is so small that its center is effectively degenerate.
+    {
+        const double area0_abs = std::abs(loop_polys.front().polygon.area());          // scaled^2
+        const Point  C0        = loop_polys.front().polygon.centroid();                 // outer centroid
+        const double R0        = std::sqrt(area0_abs / PI);                             // outer "radius" (scaled)
+        const double conc_tol  = 0.5 * R0;                                              // max centroid drift (scaled)
+        // Center cap thresholds: stop once the remaining hole is tiny. Both are in SCALED units.
+        const double r_min     = scale_(1.0);                                           // 1 mm radius (scaled)
+        // ~ (2 * line spacing)^2. ExtrusionPath::width is in mm, so scale it before squaring.
+        const double spacing_s = scale_(2.0 * double(ref.width));                       // 2*line-width (scaled)
+        const double area_min  = spacing_s * spacing_s;                                 // scaled^2
+
+        std::vector<LoopPoly> kept;
+        kept.reserve(loop_polys.size());
+        kept.push_back(loop_polys.front());                                             // always keep outermost
+        double last_area_abs = area0_abs;
+        for (size_t i = 1; i < loop_polys.size(); ++i) {
+            const double a_abs = std::abs(loop_polys[i].polygon.area());
+            // Center cap: stop adding rings once the loop is degenerate-small.
+            const double r_eq = std::sqrt(a_abs / PI);
+            if (r_eq < r_min || a_abs < area_min)
+                break;
+            // Nested: must be strictly smaller in area than the last kept loop.
+            if (a_abs >= last_area_abs)
+                continue;
+            // Concentric: centroid must sit within 0.5*R0 of the outer centroid.
+            const double drift = (loop_polys[i].polygon.centroid() - C0).cast<double>().norm();
+            if (drift > conc_tol)
+                continue;
+            kept.push_back(loop_polys[i]);
+            last_area_abs = a_abs;
+        }
+        loop_polys.swap(kept);
+    }
+    // After filtering, fewer than 2 nested rings means there is nothing to morph: leave unchanged.
+    if (loop_polys.size() < 2)
+        return;
+
+    // 4. M = sample points per revolution, derived from the outermost loop's perimeter length.
+    const Polygon &outer_polygon = loop_polys.front().polygon;
+    size_t M = std::max<size_t>(64, (size_t)(outer_polygon.length() / scale_(0.4)));
+    M = std::min<size_t>(M, 2048);
+
+    // 5. Resample EACH loop's polygon to exactly M points, evenly spaced by arc length and
+    //    angularly aligned across loops (index j ~ same angular position on every ring), with
+    //    a consistent winding direction so j advances the same way for all loops.
+    const size_t K = loop_polys.size();
+    std::vector<std::vector<Point>> resampled(K);
+    // Thread each kept ring's equivalent radius R = sqrt(|area|/PI) through alongside the
+    // resampled points, in the SAME outer->inner order, so the gap-filling interpolation below
+    // can space rings evenly by radius. (loop_polys is sorted outer->inner, same as resampled.)
+    std::vector<double> radii(K);
+    for (size_t r = 0; r < K; ++r)
+        radii[r] = std::sqrt(std::abs(loop_polys[r].polygon.area()) / PI); // scaled units
+    for (size_t r = 0; r < K; ++r) {
+        Polygon poly = loop_polys[r].polygon;
+        // Consistent winding: make every loop counter-clockwise.
+        if (! poly.is_counter_clockwise())
+            poly.reverse();
+        if (poly.points.size() < 3) {
+            // Degenerate: can't morph reliably, bail out and leave entities untouched.
+            return;
+        }
+        // Reference direction = +X from the centroid; start at the loop point whose direction
+        // from the centroid is closest to +X so index j is angularly consistent across loops.
+        const Point centroid = poly.centroid();
+        size_t start_idx = 0;
+        double best_dot = -std::numeric_limits<double>::infinity();
+        for (size_t i = 0; i < poly.points.size(); ++i) {
+            const Vec2d d = (poly.points[i] - centroid).cast<double>();
+            const double len = d.norm();
+            const double cos_to_x = (len > 0.) ? (d.x() / len) : -1.; // dot with +X unit vector
+            if (cos_to_x > best_dot) {
+                best_dot  = cos_to_x;
+                start_idx = i;
+            }
+        }
+        // Build the closed point ring rotated to start at start_idx.
+        const size_t n = poly.points.size();
+        std::vector<Point> ring;
+        ring.reserve(n + 1);
+        for (size_t i = 0; i < n; ++i)
+            ring.push_back(poly.points[(start_idx + i) % n]);
+        ring.push_back(ring.front()); // close it
+
+        // Arc-length cumulative table.
+        std::vector<double> cum(ring.size(), 0.);
+        for (size_t i = 1; i < ring.size(); ++i)
+            cum[i] = cum[i - 1] + (ring[i] - ring[i - 1]).cast<double>().norm();
+        const double total_len = cum.back();
+
+        // Emit M points equally spaced by arc length: target arc length = total_len * j / M.
+        std::vector<Point> &out = resampled[r];
+        out.reserve(M);
+        if (total_len <= 0.) {
+            for (size_t j = 0; j < M; ++j)
+                out.push_back(ring.front());
+        } else {
+            size_t seg = 0;
+            for (size_t j = 0; j < M; ++j) {
+                const double target = total_len * (double) j / (double) M;
+                while (seg + 1 < cum.size() && cum[seg + 1] < target)
+                    ++seg;
+                const double seg_len = cum[seg + 1] - cum[seg];
+                const double t = (seg_len > 0.) ? (target - cum[seg]) / seg_len : 0.;
+                out.push_back(lerp(ring[seg], ring[seg + 1], t));
+            }
+        }
+    }
+
+    // 5b. ALIGN CONSECUTIVE RINGS TO EACH OTHER (not just independently to +X).
+    //     Resampling each ring to +X independently leaves point[j] of ring r and ring r+1 at
+    //     slightly different angles; that offset grows toward the center, so the per-revolution
+    //     lerp(a[j], b[j]) connects angularly-mismatched points and produces ~3mm jumps near the
+    //     middle. Fix: keep ring[0]'s +X resampling as the reference, then for every subsequent
+    //     ring rotate its M-point sequence (preserving winding) so index 0 lands on the point
+    //     closest to the PREVIOUS ring's start point. This makes index j correspond angularly
+    //     across all rings, killing the angular-misalignment jumps.
+    for (size_t r = 1; r < K; ++r) {
+        const Point &prev_start = resampled[r - 1].front();
+        std::vector<Point> &cur = resampled[r];
+        size_t best_j   = 0;
+        double best_d2  = std::numeric_limits<double>::infinity();
+        for (size_t j = 0; j < M; ++j) {
+            const double d2 = (cur[j] - prev_start).cast<double>().squaredNorm();
+            if (d2 < best_d2) {
+                best_d2 = d2;
+                best_j  = j;
+            }
+        }
+        if (best_j != 0) {
+            // Rotate in place so index best_j becomes index 0 (winding/order unchanged).
+            std::rotate(cur.begin(), cur.begin() + best_j, cur.end());
+        }
+    }
+
+    // 5c. EVEN OUT RING SPACING by inserting interpolated rings into radial gaps.
+    //     A hollow tube's wall is perimetered from the OUTER contour inward AND from the
+    //     inner-hole boundary outward; where they meet, the under-filled strip is normally
+    //     handled by gap-fill (an ExtrusionPath we do not collect). So one middle ring is
+    //     missing and the morph leaves a visible ~1mm gap (e.g. radii 9.7 10.2 10.6 [11.1] 11.6).
+    //     The rings are now aligned (step 5b), so index j is angularly consistent across rings;
+    //     a per-point lerp of two consecutive aligned rings produces a clean concentric ring at
+    //     the in-between radius. Detect gaps via the median consecutive spacing (robust to the
+    //     one big gap) and splat in evenly-spaced interpolated rings to fill them.
+    if (K >= 2) {
+        // Consecutive radial spacings (rings ordered by DECREASING radius => positive spacings).
+        std::vector<double> spac;
+        spac.reserve(K - 1);
+        for (size_t r = 0; r + 1 < K; ++r)
+            spac.push_back(radii[r] - radii[r + 1]);
+        std::vector<double> sorted_spac = spac;
+        std::sort(sorted_spac.begin(), sorted_spac.end());
+        const size_t  m   = sorted_spac.size();
+        const double  med = (m % 2 == 1) ? sorted_spac[m / 2]
+                                         : 0.5 * (sorted_spac[m / 2 - 1] + sorted_spac[m / 2]);
+        // Choose the spacing used to fill radial gaps. Normally the in-layer median is the right
+        // wall-to-wall pitch. But a DEGENERATE slice (e.g. the near-zero-thickness top layer when
+        // the model height is an exact multiple of the layer height) makes the perimeter generator
+        // emit only the outer + inner contour with no middle rings; then K is tiny and the "median"
+        // is just the single full-wall gap, so nothing gets filled and the top prints as a 2-ring
+        // sliver. Fall back to a STABLE pitch derived from the nozzle line width (constant across
+        // all layers) whenever the layer has too few rings to trust its own median, so the top
+        // layer fills out to a full wall exactly like the body layers.
+        const double ref_spac = scale_(std::max(0.1f, ref.width)); // nozzle line spacing (scaled)
+        const double fill_spac = (K < 4 || med > 1.8 * ref_spac) ? ref_spac : med;
+        if (fill_spac > 0.) {
+            std::vector<std::vector<Point>> aug_rings;
+            std::vector<double>             aug_radii;
+            aug_rings.reserve(K * 2);
+            aug_radii.reserve(K * 2);
+            for (size_t r = 0; r + 1 < K; ++r) {
+                aug_rings.push_back(resampled[r]);
+                aug_radii.push_back(radii[r]);
+                const double s_r = spac[r];
+                if (s_r > 1.4 * fill_spac) {
+                    const long kl = std::lround(s_r / fill_spac) - 1;
+                    const size_t k = (kl > 0) ? (size_t) kl : 0;
+                    for (size_t i = 1; i <= k; ++i) {
+                        const double f = (double) i / (double) (k + 1);
+                        std::vector<Point> mid(M);
+                        for (size_t j = 0; j < M; ++j)
+                            mid[j] = lerp(resampled[r][j], resampled[r + 1][j], f);
+                        aug_rings.push_back(std::move(mid));
+                        aug_radii.push_back(radii[r] + f * (radii[r + 1] - radii[r]));
+                    }
+                }
+            }
+            aug_rings.push_back(resampled[K - 1]);
+            aug_radii.push_back(radii[K - 1]);
+            resampled.swap(aug_rings);
+            radii.swap(aug_radii);
+        }
+    }
+    const size_t K_aug = resampled.size();
+
+    // 6. Order outer->inner (already sorted that way); reverse to inner->outer on odd layers.
+    if (layer_id % 2 == 1) {
+        std::reverse(resampled.begin(), resampled.end());
+        std::reverse(radii.begin(), radii.end());
+    }
+
+    // 7. Build the path: hold each ring FLAT at its own radius, and step inward to the next
+    //    ring only over a short eased transition (~L_TRANS_RADIAL arc, smoothstep so there is no
+    //    sharp jerk) at the ring seam - instead of spiralling the radius over the whole
+    //    revolution. Seams are aligned across rings (step 5b), so they stack into one line.
+    const double L_TRANS_RADIAL = scale_(1.27); // 0.05 inch of arc for the wall-to-wall step
+    std::vector<Point> spiral;
+    spiral.reserve((size_t) K_aug * M);
+    for (size_t r = 0; r + 1 < K_aug; ++r) {
+        const std::vector<Point> &a = resampled[r];
+        const std::vector<Point> &b = resampled[r + 1];
+        double circ = 0.;
+        for (size_t j = 0; j < M; ++j)
+            circ += (a[(j + 1) % M] - a[j]).cast<double>().norm();
+        size_t trans = (circ > 0.) ? (size_t)(L_TRANS_RADIAL * (double) M / circ + 0.5) : M;
+        if (trans < 1) trans = 1;
+        if (trans > M) trans = M;
+        const size_t flat = M - trans;        // points held flat at ring r before the step
+        for (size_t j = 0; j < M; ++j) {
+            double t;
+            if (j < flat) {
+                t = 0.0;                       // flat circle at ring r's radius
+            } else {
+                double u = double(j - flat + 1) / double(trans); // 0..1 across the seam step
+                if (u > 1.0) u = 1.0;
+                t = u * u * (3.0 - 2.0 * u);   // smoothstep ease - no kink at either end
+            }
+            spiral.push_back(lerp(a[j], b[j], t));
+        }
+    }
+    // Append the final ring fully to finish the innermost (or outermost) ring.
+    for (size_t j = 0; j < M; ++j)
+        spiral.push_back(resampled[K_aug - 1][j]);
+
+    // 8. Build a single ExtrusionPath from the spiral points (z = 0; Z applied by post-processor).
+    //    Bead-width fix: set the bead width to MATCH the ring spacing so adjacent rings fuse.
+    //    Copying ref.width (the perimeter line width) leaves each bead ~0.08mm narrower than the
+    //    ring spacing, so rings don't touch on upper layers and the wall is gappy. Recompute the
+    //    median consecutive ring spacing from the FINAL (augmented) radii here (the step-5c `med`
+    //    is out of scope), convert scaled->mm, and drive both the bead width and the flow.
+    ExtrusionPath path(ref.role(), ref.mm3_per_mm, ref.width, ref.height);
+    {
+        std::vector<double> fspac;            // consecutive |spacings| of the final ring set (scaled)
+        fspac.reserve(radii.size());
+        for (size_t r = 0; r + 1 < radii.size(); ++r)
+            fspac.push_back(std::abs(radii[r] - radii[r + 1]));
+        if (! fspac.empty()) {
+            std::sort(fspac.begin(), fspac.end());
+            const size_t fm  = fspac.size();
+            const double med_scaled = (fm % 2 == 1) ? fspac[fm / 2]
+                                                    : 0.5 * (fspac[fm / 2 - 1] + fspac[fm / 2]);
+            if (med_scaled > 0.) {
+                // Deposit each bead slightly WIDER than the ring pitch so adjacent rings overlap
+                // and fuse into a solid wall. Width == pitch (0% overlap) leaves the beads merely
+                // touching: that reads solid at the tight top-layer pitch (~0.42mm) but visibly
+                // gappy at the body's natural perimeter pitch (~0.45mm). A ~15% overlap closes the
+                // seam at every pitch without meaningful over-extrusion (matches the overlap solid
+                // infill uses). Rectangular flow (w*h) keeps the deposited width == w.
+                const double OVERLAP = 1.15;
+                const double w_mm = unscale_(med_scaled) * OVERLAP;  // bead width in mm (overlapped)
+                const double h    = (double) ref.height;             // layer height (mm)
+                path.width        = (float) w_mm;
+                path.mm3_per_mm   = w_mm * h;
+            }
+        }
+    }
+    path.polyline.points.reserve(spiral.size());
+    for (const Point &p : spiral)
+        path.polyline.points.push_back(Point3(p.x(), p.y(), coord_t(0)));
+
+    // 9. Replace the loop collection with the single spiral path.
+    entities.clear();
+    entities.append(std::move(path));
+}
+
 void PerimeterGenerator::process_classic()
 {
     group_region_by_fuzzify(*this);
@@ -1448,6 +1768,12 @@ void PerimeterGenerator::process_classic()
                 steep_overhang_hole    = true;
             }
             ExtrusionEntityCollection entities = traverse_loops(*this, contours.front(), thin_walls, steep_overhang_contour, steep_overhang_hole, false);
+            if (m_spiral_vase && entities.entities.size() > 1) {
+                // Orca: multi-wall spiral vase - morph the concentric perimeter loops into one
+                // continuous smooth Archimedean spiral (outer->inner, alternating inner->outer on
+                // odd layers) so there is no gap or jerk between rings.
+                make_multiwall_spiral(entities, (size_t) this->layer_id);
+            } else {
             // All walls are counter-clockwise initially, so we don't need to reorient it if that's what we want
             if (config->overhang_reverse) {
                 reorient_perimeters(entities, steep_overhang_contour, steep_overhang_hole,
@@ -1564,6 +1890,8 @@ void PerimeterGenerator::process_classic()
                 }
             }
             
+            } // Orca: end multi-wall-spiral vs. normal wall-ordering
+
             // append perimeters for this slice as a collection
             if (! entities.empty())
                 this->loops->append(entities);

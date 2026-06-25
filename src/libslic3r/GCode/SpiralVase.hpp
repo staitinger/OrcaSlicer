@@ -31,6 +31,9 @@ public:
     }
 
     std::string process_layer(const std::string &gcode, bool last_layer);
+    // Orca: multi-wall (thick) spiral vase - ramps Z per concentric wall (each wall its own
+    // helix) using the ;SPIRAL_VASE_WALL markers emitted during perimeter export.
+    std::string process_layer_multiwall(const std::string &gcode, bool last_layer);
     void set_max_xy_smoothing(float max) {
         m_max_xy_smoothing = max;
     }
@@ -45,6 +48,8 @@ private:
     // Whether to interpolate XY coordinates with the previous layer. Results in no seam at layer changes
     bool                m_smooth_spiral = false;
     std::vector<SpiralPoint> * m_previous_layer;
+    // Orca: multi-wall spiral vase - previous layer's path for each concentric wall (index 0 = outer wall).
+    std::vector<std::vector<SpiralPoint>> m_previous_layer_per_wall;
 };
 }
 

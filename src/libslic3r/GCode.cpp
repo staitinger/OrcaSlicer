@@ -4595,11 +4595,16 @@ LayerResult GCode::process_layer(
     // Just a reminder: A spiral vase mode is allowed for a single object, single material print only.
     m_enable_loop_clipping = true;
     if (m_spiral_vase && layers.size() == 1 && support_layer == nullptr) {
+        // Orca: spiral Z-ramp is enabled for BOTH classic single-wall vase and multi-wall
+        // vase. For multi-wall the SpiralVase post-processor ramps Z per-wall (each
+        // concentric wall is its own helix), so we must NOT disable spiral just because a
+        // layer has more than one perimeter.
         bool enable = (layer.id() > 0 || !print.has_brim()) && (layer.id() >= (size_t)print.config().skirt_height.value && ! print.has_infinite_skirt());
         if (enable) {
             for (const LayerRegion *layer_region : layer.regions())
                 if (size_t(layer_region->region().config().bottom_shell_layers.value) > layer.id() ||
-                    layer_region->perimeters.items_count() > 1u ||
+                    // Only the classic single-wall vase requires exactly one perimeter.
+                    (print.config().spiral_mode_wall_count.value == 1 && layer_region->perimeters.items_count() > 1u) ||
                     layer_region->fills.items_count() > 0) {
                     enable = false;
                     break;
@@ -6138,8 +6143,14 @@ std::string GCode::extrude_perimeters(const Print &print, const std::vector<Obje
                 : (m_config.is_infill_first == is_infill_first);
             if (!should_print) continue;
 
-            for (const ExtrusionEntity* ee : region.perimeters)
+            // Orca: multi-wall spiral vase - mark each concentric wall so the SpiralVase
+            // post-processor can reliably segment the loops and ramp Z per wall.
+            const bool mark_spiral_walls = m_config.spiral_mode && print.config().spiral_mode_wall_count.value != 1;
+            for (const ExtrusionEntity* ee : region.perimeters) {
+                if (mark_spiral_walls)
+                    gcode += ";SPIRAL_VASE_WALL\n";
                 gcode += this->extrude_entity(*ee, "perimeter", -1., region.perimeters);
+            }
         }
     return gcode;
 }

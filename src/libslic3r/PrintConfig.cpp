@@ -5820,6 +5820,17 @@ void PrintConfigDef::init_fff_params()
     def->set_default_value(new ConfigOptionFloat(0));
     def->mode = comAdvanced;
 
+    def = this->add("spiral_mode_wall_count", coInt);
+    def->label = L("Spiral vase wall count");
+    def->tooltip = L("Number of concentric walls for spiral vase mode. 1 (default) is the classic single-wall vase. "
+                     "Set 0 to auto-fill: the slicer prints as many concentric walls as fit the model's actual wall "
+                     "thickness, so you control the thickness from the geometry. A value greater than 1 caps the wall count. "
+                     "Each wall is spiralized into its own seamless helix and the outer surface has no seam.");
+    def->min = 0;
+    def->max = 100;
+    def->mode = comSimple;
+    def->set_default_value(new ConfigOptionInt(1));
+
     def = this->add("timelapse_type", coEnum);
     def->label = L("Timelapse");
     def->tooltip = L("If smooth or traditional mode is selected, a timelapse video will be generated for each print. After each layer is printed, a snapshot is taken with the chamber camera. All of these snapshots are composed into a timelapse video when printing completes. If smooth mode is selected, the toolhead will move to the excess chute after each layer is printed and then take a snapshot. Since the melt filament may leak from the nozzle during the process of taking a snapshot, a prime tower is required for smooth mode to wipe the nozzle.");
@@ -8470,10 +8481,21 @@ void DynamicPrintConfig::normalize_fdm(int used_filaments)
             opt_n->values.assign(opt_n->values.size(), false);  // Set all values to false.
         }
         {
-            this->opt<ConfigOptionInt>("wall_loops", true)->value       = 1;
+            int spiral_walls = this->has("spiral_mode_wall_count")
+                                   ? this->opt<ConfigOptionInt>("spiral_mode_wall_count", true)->value : 1;
+            // 0 = auto-fill: emit as many concentric walls as fit the model's wall thickness
+            // (the perimeter generator stops on its own once the cross-section is full).
+            this->opt<ConfigOptionInt>("wall_loops", true)->value       = (spiral_walls <= 0) ? 1000 : spiral_walls;
             this->opt<ConfigOptionBool>("alternate_extra_wall", true)->value = false;
             this->opt<ConfigOptionInt>("top_shell_layers", true)->value = 0;
             this->opt<ConfigOptionPercent>("sparse_infill_density", true)->value = 0;
+            if (spiral_walls != 1) {
+                // Orca: thick-vase mode - bake in "start from the build plate": no separate
+                // solid bottom shell (the filled first layer is the floor).
+                this->opt<ConfigOptionInt>("bottom_shell_layers", true)->value = 0;
+                if (this->has("bottom_shell_thickness"))
+                    this->opt<ConfigOptionFloat>("bottom_shell_thickness", true)->value = 0;
+            }
         }
     }
 
@@ -8567,10 +8589,21 @@ void DynamicPrintConfig::normalize_fdm_1()
             opt_n->values.assign(opt_n->values.size(), false);  // Set all values to false.
         }
         {
-            this->opt<ConfigOptionInt>("wall_loops", true)->value       = 1;
+            int spiral_walls = this->has("spiral_mode_wall_count")
+                                   ? this->opt<ConfigOptionInt>("spiral_mode_wall_count", true)->value : 1;
+            // 0 = auto-fill: emit as many concentric walls as fit the model's wall thickness
+            // (the perimeter generator stops on its own once the cross-section is full).
+            this->opt<ConfigOptionInt>("wall_loops", true)->value       = (spiral_walls <= 0) ? 1000 : spiral_walls;
             this->opt<ConfigOptionBool>("alternate_extra_wall", true)->value = false;
             this->opt<ConfigOptionInt>("top_shell_layers", true)->value = 0;
             this->opt<ConfigOptionPercent>("sparse_infill_density", true)->value = 0;
+            if (spiral_walls != 1) {
+                // Orca: thick-vase mode - bake in "start from the build plate": no separate
+                // solid bottom shell (the filled first layer is the floor).
+                this->opt<ConfigOptionInt>("bottom_shell_layers", true)->value = 0;
+                if (this->has("bottom_shell_thickness"))
+                    this->opt<ConfigOptionFloat>("bottom_shell_thickness", true)->value = 0;
+            }
         }
     }
 
@@ -10354,7 +10387,7 @@ std::map<std::string, std::string> validate(const FullPrintConfig &cfg, bool und
     if (cfg.spiral_mode && under_cli) {
         // Note that we might want to have more than one perimeter on the bottom
         // solid layers.
-        if (cfg.wall_loops != 1) {
+        if (cfg.wall_loops < 1) {
             error_message.emplace("wall_loops", L("Invalid value when spiral vase mode is enabled: ") + std::to_string(cfg.wall_loops));
             //return "Can't make more than one perimeter when spiral vase mode is enabled";
             //return "Can't make less than one perimeter when spiral vase mode is enabled";
