@@ -1321,62 +1321,61 @@ static void make_multiwall_spiral(ExtrusionEntityCollection &entities, size_t la
         }
     }
 
-    // 5c. EVEN OUT RING SPACING by inserting interpolated rings into radial gaps.
-    //     A hollow tube's wall is perimetered from the OUTER contour inward AND from the
-    //     inner-hole boundary outward; where they meet, the under-filled strip is normally
-    //     handled by gap-fill (an ExtrusionPath we do not collect). So one middle ring is
-    //     missing and the morph leaves a visible ~1mm gap (e.g. radii 9.7 10.2 10.6 [11.1] 11.6).
-    //     The rings are now aligned (step 5b), so index j is angularly consistent across rings;
-    //     a per-point lerp of two consecutive aligned rings produces a clean concentric ring at
-    //     the in-between radius. Detect gaps via the median consecutive spacing (robust to the
-    //     one big gap) and splat in evenly-spaced interpolated rings to fill them.
-    if (K >= 2) {
-        // Consecutive radial spacings (rings ordered by DECREASING radius => positive spacings).
-        std::vector<double> spac;
-        spac.reserve(K - 1);
-        for (size_t r = 0; r + 1 < K; ++r)
-            spac.push_back(radii[r] - radii[r + 1]);
-        std::vector<double> sorted_spac = spac;
-        std::sort(sorted_spac.begin(), sorted_spac.end());
-        const size_t  m   = sorted_spac.size();
-        const double  med = (m % 2 == 1) ? sorted_spac[m / 2]
-                                         : 0.5 * (sorted_spac[m / 2 - 1] + sorted_spac[m / 2]);
-        // Choose the spacing used to fill radial gaps. Normally the in-layer median is the right
-        // wall-to-wall pitch. But a DEGENERATE slice (e.g. the near-zero-thickness top layer when
-        // the model height is an exact multiple of the layer height) makes the perimeter generator
-        // emit only the outer + inner contour with no middle rings; then K is tiny and the "median"
-        // is just the single full-wall gap, so nothing gets filled and the top prints as a 2-ring
-        // sliver. Fall back to a STABLE pitch derived from the nozzle line width (constant across
-        // all layers) whenever the layer has too few rings to trust its own median, so the top
-        // layer fills out to a full wall exactly like the body layers.
+    // 5c. UNIFORMLY RE-SPACE the wall. Discard the perimeter generator's uneven ring radii and lay
+    //     down a fresh set of rings at a CONSTANT pitch from the outermost radius to the innermost,
+    //     interpolating each new ring's SHAPE from the two collected rings that bracket its radius
+    //     (rings are aligned in step 5b, so a per-point lerp is a clean concentric blend). This
+    //     guarantees a fully solid wall with no leftover strip for ANY geometry - straight tube OR
+    //     tapered cone. Otherwise the perimeter generator hands the fractional leftover (where the
+    //     outer-going and inner-going offset fronts meet) to gap-fill, which we do NOT collect and
+    //     which then prints as a separate, unbonded feature with its own travels - the visible
+    //     white ring the user saw on the cone. We suppress that gap-fill in spiral mode (see
+    //     has_gap_fill in process_classic) and cover the whole wall here instead.
+    {
         const double ref_spac = scale_(std::max(0.1f, ref.width)); // nozzle line spacing (scaled)
-        const double fill_spac = (K < 4 || med > 1.8 * ref_spac) ? ref_spac : med;
-        if (fill_spac > 0.) {
-            std::vector<std::vector<Point>> aug_rings;
-            std::vector<double>             aug_radii;
-            aug_rings.reserve(K * 2);
-            aug_radii.reserve(K * 2);
-            for (size_t r = 0; r + 1 < K; ++r) {
-                aug_rings.push_back(resampled[r]);
-                aug_radii.push_back(radii[r]);
-                const double s_r = spac[r];
-                if (s_r > 1.4 * fill_spac) {
-                    const long kl = std::lround(s_r / fill_spac) - 1;
-                    const size_t k = (kl > 0) ? (size_t) kl : 0;
-                    for (size_t i = 1; i <= k; ++i) {
-                        const double f = (double) i / (double) (k + 1);
-                        std::vector<Point> mid(M);
-                        for (size_t j = 0; j < M; ++j)
-                            mid[j] = lerp(resampled[r][j], resampled[r + 1][j], f);
-                        aug_rings.push_back(std::move(mid));
-                        aug_radii.push_back(radii[r] + f * (radii[r + 1] - radii[r]));
-                    }
-                }
+        // Natural pitch = median collected spacing; fall back to the nozzle width when the layer
+        // has too few rings to trust its own median (e.g. a degenerate top/bottom slice that the
+        // perimeter generator reduced to just the outer + inner contour).
+        double pitch = ref_spac;
+        if (K >= 4) {
+            std::vector<double> spac;
+            spac.reserve(K - 1);
+            for (size_t r = 0; r + 1 < K; ++r)
+                spac.push_back(std::abs(radii[r] - radii[r + 1]));
+            std::sort(spac.begin(), spac.end());
+            const double med = spac[spac.size() / 2];
+            if (med > 0. && med <= 1.8 * ref_spac)
+                pitch = med;
+        }
+        const double r_outer = radii.front();          // K rings are sorted outer -> inner
+        const double r_inner = radii.back();
+        const double span    = r_outer - r_inner;
+        if (pitch > 0. && span > 0.) {
+            size_t N = (size_t) std::lround(span / pitch) + 1; // keep neighbours within `pitch`
+            if (N < 2) N = 2;
+            if (N < K) N = K;                           // never drop below what we already had
+            std::vector<std::vector<Point>> uni_rings;
+            std::vector<double>             uni_radii;
+            uni_rings.reserve(N);
+            uni_radii.reserve(N);
+            size_t a = 0;                               // bracket index into the collected rings
+            for (size_t t = 0; t < N; ++t) {
+                const double rt = r_outer - span * (double) t / (double) (N - 1);
+                // Advance `a` so that radii[a] >= rt >= radii[a+1] (radii are decreasing).
+                while (a + 2 < K && radii[a + 1] >= rt)
+                    ++a;
+                const double ra = radii[a], rb = radii[a + 1];
+                const double denom = ra - rb;
+                double f = (denom != 0.) ? (ra - rt) / denom : 0.;
+                if (f < 0.) f = 0.; else if (f > 1.) f = 1.;
+                std::vector<Point> ring(M);
+                for (size_t j = 0; j < M; ++j)
+                    ring[j] = lerp(resampled[a][j], resampled[a + 1][j], f);
+                uni_rings.push_back(std::move(ring));
+                uni_radii.push_back(rt);
             }
-            aug_rings.push_back(resampled[K - 1]);
-            aug_radii.push_back(radii[K - 1]);
-            resampled.swap(aug_rings);
-            radii.swap(aug_radii);
+            resampled.swap(uni_rings);
+            radii.swap(uni_radii);
         }
     }
     const size_t K_aug = resampled.size();
@@ -1509,7 +1508,10 @@ void PerimeterGenerator::process_classic()
     // internal flow which is unrelated.
     coord_t min_spacing         = coord_t(perimeter_spacing      * (1 - INSET_OVERLAP_TOLERANCE));
     coord_t ext_min_spacing     = coord_t(ext_perimeter_spacing  * (1 - INSET_OVERLAP_TOLERANCE));
-    bool    has_gap_fill 		= this->config->gap_infill_speed.value > 0;
+    // Orca: in multi-wall spiral (thick vase) mode the morph re-spaces the whole wall solidly
+    // (step 5c), so the perimeter generator must NOT also emit gap-fill - it would print as a
+    // separate, unbonded feature (the visible white ring) that the morph does not absorb.
+    bool    has_gap_fill 		= this->config->gap_infill_speed.value > 0 && !m_spiral_vase;
 
     // BBS: this flow is for smaller external perimeter for small area
     coord_t ext_min_spacing_smaller = coord_t(ext_perimeter_spacing * (1 - SMALLER_EXT_INSET_OVERLAP_TOLERANCE));
